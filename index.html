@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WebMCP fixture: approval-gated tool registration</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 42rem; margin: 2rem auto; padding: 0 1rem; color: #1b1b1b; background: #fff; }
+  h1 { font-size: 1.25rem; }
+  .note { border-left: 4px solid #8a6d00; background: #fff8e1; padding: .5rem .75rem; }
+  pre { background: #f3f3f3; padding: .75rem; overflow-x: auto; white-space: pre-wrap; }
+  button { font: inherit; padding: .5rem 1rem; min-height: 44px; }
+  label { display: block; margin: .75rem 0; }
+  #status { font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>WebMCP fixture: approval-gated tool registration</h1>
+<p class="note">A fixture for webmachinelearning/webmcp#288. No money, no server, no real service: prices come from a table in this page and bookings live in page memory. It shows only the registry behaviour described in the README. It is not a security boundary.</p>
+
+<h2>Limits card</h2>
+<pre id="card" aria-live="off">(press Approve to draw the card)</pre>
+<p id="cardstate" role="status">No card approved.</p>
+
+<label><input type="checkbox" id="others"> Also let anything else in this browser that can use this page's tools book inside these limits (WebMCP)</label>
+
+<p>
+  <button id="approve" type="button">Approve with passkey</button>
+  <button id="stop" type="button">Stop</button>
+</p>
+<p id="status" role="status">Not approved.</p>
+<pre id="log" aria-label="Page log"></pre>
+
+<script>
+'use strict';
+// The stand-in for the server's own price table. A tool argument never carries an amount.
+const SERVICES = Object.freeze({ river_cruise: { label: 'River cruise', price: 60 }, spa_duo: { label: 'Spa ritual for two', price: 120 }, late_checkout: { label: 'Late checkout', price: 25 } });
+const BASE_TERMS = Object.freeze({ services: Object.freeze(['river_cruise', 'late_checkout']), budget: 100, perBooking: 80, maxPayments: 2 });
+
+const $ = (id) => document.getElementById(id);
+const log = (m) => { $('log').textContent += m + '\n'; };
+const b64url = (u8) => btoa(String.fromCharCode(...u8)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+// approved: the one live approval object, or null. attempt: the AbortController of a passkey step in flight, or null.
+const state = { approved: null, attempt: null, bookings: [], approvalAc: null, baseAc: null, credentialId: null };
+
+// The card text is exactly what the passkey challenge commits to. The callers line is always drawn, yes or no.
+function cardText(t) {
+  return [
+    'Services: ' + t.services.join(', '),
+    'Total budget: ' + t.budget + ' EUR',
+    'Cap per booking: ' + t.perBooking + ' EUR',
+    'Payments: ' + t.maxPayments,
+    "Anything else in this browser that can use this page's tools may book inside these limits: " + (t.others === true ? 'yes' : 'no'),
+  ].join('\n');
+}
+
+function reg(def, ac) {   // resolves true when the browser accepted the registration, false when it refused it
+  try { return Promise.resolve(document.modelContext.registerTool(def, { signal: ac.signal })).then(() => true, (e) => { log('registration refused: ' + (e && e.name)); return false; }); }
+  catch (e) { log('registration threw: ' + (e && e.name)); return Promise.resolve(false); }
+}
+
+const LIST = { name: 'list_services', description: 'List the services and their prices in EUR.', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true }, execute: () => ({ services: Object.entries(SERVICES).map(([id, s]) => ({ id, label: s.label, price_eur: s.price })) }) };
+
+function baseOn() { if (state.baseAc || !document.modelContext) return; state.baseAc = new AbortController(); reg(LIST, state.baseAc); }
+function baseOff() { if (state.baseAc) { state.baseAc.abort(); state.baseAc = null; } }
+
+
+// Each tool set is bound to its own approval object, so an older approval's tools can never read a newer approval's terms.
+function approvalTools(ac, approval) {
+  const live = () => !ac.signal.aborted && state.approved === approval;   // a call that begins after Stop fails closed
+  const t = approval.terms, bks = approval.bookings;   // spend and payment count belong to this approval, not to the page
+  const spent = () => bks.reduce((n, b) => n + b.price_eur, 0);
+  return [
+    LIST,
+    { name: 'get_mandate_status', description: 'Read the approved limits and what has been spent.', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true },
+      execute: () => live() ? { status: 'open', terms: { ...t, services: [...t.services] }, spent_eur: spent(), payments: bks.length } : { status: 'none' } },
+    { name: 'book_within_mandate', description: 'Book one service inside the approved limits. Carries a service id and a quantity, never an amount.',
+      inputSchema: { type: 'object', properties: { service_id: { type: 'string' }, qty: { type: 'integer', minimum: 1, maximum: 3 } }, required: ['service_id', 'qty'] },
+      annotations: { consequentialHint: true },
+      execute: (args) => {
+        if (!live()) return { status: 'refused', reason: 'no_mandate' };
+        const svc = SERVICES[args && args.service_id], qty = args && args.qty;
+        if (!svc || !t.services.includes(args.service_id)) return { status: 'refused', reason: 'service_not_allowed' };
+        if (!Number.isInteger(qty) || qty < 1 || qty > 3) return { status: 'refused', reason: 'bad_quantity' };
+        if (bks.length >= t.maxPayments) return { status: 'refused', reason: 'payment_count' };
+        const price = svc.price * qty;   // priced here, whatever the caller says
+        if (price > t.perBooking) return { status: 'refused', reason: 'over_booking_cap', price_eur: price, cap_eur: t.perBooking };
+        if (spent() + price > t.budget) return { status: 'refused', reason: 'over_budget', price_eur: price, remaining_eur: t.budget - spent() };
+        const booking = { service_id: args.service_id, qty, price_eur: price };
+        bks.push(booking); state.bookings.push(booking);   // state.bookings is the page-lifetime count the driver reads
+        return { status: 'paid', service_id: args.service_id, qty, price_eur: price, remaining_eur: t.budget - spent() };
+      } },
+  ];
+}
+
+// Creates a throwaway passkey for this page the first time Approve is pressed. It asks for a non-discoverable credential; some authenticators store one anyway.
+async function ensureCredential(signal) {
+  if (state.credentialId) return state.credentialId;
+  const cred = await navigator.credentials.create({ signal, publicKey: {
+    rp: { name: 'fixture', id: location.hostname }, user: { id: new Uint8Array([1]), name: 'fixture', displayName: 'fixture' },
+    challenge: crypto.getRandomValues(new Uint8Array(32)), pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+    authenticatorSelection: { residentKey: 'discouraged', userVerification: 'required' }, timeout: 30000 } });
+  state.credentialId = new Uint8Array(cred.rawId); return state.credentialId;
+}
+
+async function approve() {
+  if (state.approved || state.attempt) return;                // one approval, one passkey step at a time
+  const attempt = new AbortController(); state.attempt = attempt;
+  const done = () => { if (state.attempt === attempt) state.attempt = null; };
+  // Read the checkbox ONCE, here, into a frozen object. Nothing below reads the checkbox again.
+  const terms = Object.freeze({ ...BASE_TERMS, services: Object.freeze([...BASE_TERMS.services]), others: $('others').checked });
+  const text = cardText(terms); $('card').textContent = text; $('cardstate').textContent = 'Pending passkey: this card is not approved yet.';
+  const notApproved = () => { if (!state.approved) $('cardstate').textContent = 'Not approved: the card above was not approved.'; };
+  try {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+    const expected = b64url(digest);                          // fixed before the browser sees the challenge
+    let assertion;
+    try {
+      const id = await ensureCredential(attempt.signal);
+      assertion = await navigator.credentials.get({ signal: attempt.signal, publicKey: { challenge: digest.slice(), rpId: location.hostname, allowCredentials: [{ type: 'public-key', id }], userVerification: 'required', timeout: 30000 } });
+    } catch (e) { if (!attempt.signal.aborted) { $('status').textContent = 'Passkey step failed: ' + (e && e.name); notApproved(); } return; }
+    if (attempt.signal.aborted) return;                       // Stop was pressed during the passkey step: nothing is approved
+    // Local check only: the challenge in the returned client data is the digest of the card text. The signature itself is not verified here.
+    let cd;
+    try { cd = JSON.parse(new TextDecoder().decode(assertion.response.clientDataJSON)); }
+    catch (e) { $('status').textContent = 'Passkey response unreadable. Not approved.'; notApproved(); return; }
+    if (!cd || typeof cd !== 'object' || cd.type !== 'webauthn.get' || cd.origin !== location.origin || cd.challenge !== expected) { $('status').textContent = 'Client data does not match the card. Not approved.'; notApproved(); return; }
+    const approval = Object.freeze({ terms, digest: expected, bookings: [] });
+    state.approved = approval;
+    baseOff();                                                // the page's ordinary tools are withdrawn while an approval runs
+    state.approvalAc = new AbortController();
+    const defs = terms.others === true && document.modelContext ? approvalTools(state.approvalAc, approval) : [];
+    const regs = defs.map((def) => reg(def, state.approvalAc));
+    $('status').textContent = 'Approved. Other callers: ' + (terms.others === true ? 'allowed' : 'not allowed') + '.';
+    $('cardstate').textContent = 'Approved card.';
+    // Report what the registry actually lists once every registration has settled, and count only this approval's own tools.
+    if (defs.length) Promise.allSettled(regs).then(() => document.modelContext.getTools()).then((ts) => {
+      if (state.approved !== approval) return;
+      const have = ts.filter((x) => defs.some((d) => d.name === x.name)).length;
+      $('status').textContent = 'Approved. Other callers: allowed (' + have + ' of ' + defs.length + ' tools listed).';
+    }).catch(() => {});
+    log('approved; challenge commits to ' + approval.digest);
+  } finally { done(); }
+}
+
+function stop() {
+  if (state.attempt) { state.attempt.abort(); state.attempt = null; }   // cancels a passkey step still in flight
+  if (state.approvalAc) { state.approvalAc.abort(); state.approvalAc = null; }
+  state.approved = null; baseOn();
+  $('status').textContent = 'Stopped.'; $('cardstate').textContent = 'Stopped: no card is approved.'; log('stopped');
+}
+
+$('approve').addEventListener('click', approve);
+$('stop').addEventListener('click', stop);
+// Deliberately no listener on #others after approval: the registry follows the approved terms, not the form.
+// Only read-only views are exposed, so a page script cannot widen the approved terms through this object.
+window.__fixture = Object.freeze({ cardText, bookingCount: () => state.bookings.length });
+baseOn();
+</script>
+</body>
+</html>

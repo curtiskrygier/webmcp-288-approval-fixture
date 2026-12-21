@@ -1,0 +1,10 @@
+{
+  "name": "webmcp-fixture-288",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "description": "Fixture for webmachinelearning/webmcp#288: approval-gated tool registration",
+  "scripts": { "start": "node serve.mjs", "test": "node run.mjs" },
+  "dependencies": { "playwright-core": "^1.64.1" }
+}
