@@ -36,7 +36,7 @@ CHROMIUM_PATH=/path/to/chromium node run.mjs
 
 `CHROMIUM_PATH` is required because `playwright-core` does not ship a browser. If `playwright-core` is installed elsewhere, set `PLAYWRIGHT_DIR` to that `node_modules` directory. If your Chromium will not start without it, set `NO_SANDBOX=1`.
 
-The driver prints the browser version, one PASS or FAIL line per check (a scenario that cannot finish prints a FAIL line too), and the observed stale-handle error. It writes `last-run.json` and exits 1 if any check fails.
+The driver runs 33 checks. It prints the browser version, one PASS or FAIL line per check (a scenario that cannot finish prints a FAIL line too), and the observed stale-handle error. It writes `last-run.json` and exits 1 if any check fails.
 
 To explore by hand, run `node serve.mjs` and open the printed address in a Chromium with `--enable-features=WebMCP`. The first Approve registers a throwaway passkey for `localhost` (it asks for a non-discoverable one, but some authenticators make a discoverable one anyway, and every reload makes a new one, so delete the "fixture" entries afterwards) and then asks for an assertion, so you will see two prompts. A virtual authenticator (DevTools, WebAuthn panel) is the easiest way through.
 
