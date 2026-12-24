@@ -25,6 +25,22 @@ No money moves and there is no server. Prices come from a table in the page and 
 - No model is involved. The driver is a script calling `getTools()` and `executeTool()` directly.
 - Without the tick there is no in-page booking UI: an unticked approval only withdraws `list_services`.
 
+## Two calls in flight
+
+`in-flight.mjs` starts two bookings at the same moment under one approval with a total of 100. It does not change `index.html`: it makes two variants of the page in memory, each with a simulated 60 ms payment, and runs the same calls against all three.
+
+| Page | Two calls for 60 | 60 and 25 |
+|---|---|---|
+| `index.html` as published | one paid, one refused | both paid |
+| Checks, waits for the payment, then charges | **both paid, 120 spent** | both paid |
+| Reserves the amount and one use, then waits | one paid, one refused | both paid |
+
+The published page is safe here only because its `execute` checks and charges in one synchronous step. It has no server to wait for.
+
+In the third page a payment known to have failed gives its reservation back, so a later call for 60 is paid. A payment with an unknown outcome, such as a timeout, keeps its reservation, so a later call for 60 is refused.
+
+The payment is a timer and its outcome is set by the script. Finding out later what happened to an unknown payment is not covered. Neither is a host and a service sharing one approval, or one approval used from several tabs or processes.
+
 ## Run it
 
 Needs Node 20 or later and Chromium with WebMCP enabled. It was tested on Chromium 153.0.8010.47 only. The call shapes it uses (`document.modelContext.registerTool`, `executeTool` with a JSON string) are Chromium 153's and the draft spec is still moving, so a newer build may need changes. The driver passes `--enable-features=WebMCP` itself.
@@ -32,11 +48,14 @@ Needs Node 20 or later and Chromium with WebMCP enabled. It was tested on Chromi
 ```
 npm install
 CHROMIUM_PATH=/path/to/chromium node run.mjs
+CHROMIUM_PATH=/path/to/chromium node in-flight.mjs
 ```
 
 `CHROMIUM_PATH` is required because `playwright-core` does not ship a browser. If `playwright-core` is installed elsewhere, set `PLAYWRIGHT_DIR` to that `node_modules` directory. If your Chromium will not start without it, set `NO_SANDBOX=1`.
 
 The driver runs 33 checks. It prints the browser version, one PASS or FAIL line per check (a scenario that cannot finish prints a FAIL line too), and the observed stale-handle error. It writes `last-run.json` and exits 1 if any check fails.
+
+`in-flight.mjs` runs 8 cases, 5 times each (set `RUNS` to change that), and exits 1 if any run differs from what is expected. One case is expected to overspend.
 
 To explore by hand, run `node serve.mjs` and open the printed address in a Chromium with `--enable-features=WebMCP`. The first Approve registers a throwaway passkey for `localhost` (it asks for a non-discoverable one, but some authenticators make a discoverable one anyway, and every reload makes a new one, so delete the "fixture" entries afterwards) and then asks for an assertion, so you will see two prompts. A virtual authenticator (DevTools, WebAuthn panel) is the easiest way through.
 
@@ -45,6 +64,7 @@ To explore by hand, run `node serve.mjs` and open the printed address in a Chrom
 - `index.html`: the page and the tool registration.
 - `serve.mjs`: a static server bound to localhost (WebAuthn needs a hostname, not an IP address).
 - `run.mjs`: the driver and the checks.
+- `in-flight.mjs`: two calls at once against one approval, on the page and two variants of it.
 - `package.json` and `package-lock.json`: the one dependency (`playwright-core`, locked) and the two scripts.
 - `LICENSE`: MIT.
 - `.gitignore`: keeps `last-run.json` and `node_modules/` out of the repository.
