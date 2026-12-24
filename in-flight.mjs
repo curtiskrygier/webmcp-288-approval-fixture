@@ -1,7 +1,7 @@
 // Two calls in flight against one approval: what happens when the page waits between checking a limit and charging it.
 // usage: CHROMIUM_PATH=/path/to/chromium node in-flight.mjs
 // env: the same as run.mjs, and RUNS (default 5), the number of runs of each case
-// index.html is not changed. The two variants are made from it in memory, by the replacements below, and served to the browser.
+// index.html is not changed. The variants are made from it in memory, by the replacements below, and served to the browser.
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -33,6 +33,24 @@ const pages = {
         if (outcome === 'failed') { bks.splice(bks.indexOf(booking), 1); state.bookings.splice(state.bookings.indexOf(booking), 1); }
         if (outcome !== 'paid') return { status: outcome };`),
 };
+// Two more variants. Both reserve first, report confirmed and held amounts apart, and can be told later what happened to a held booking.
+// They differ only in how a failure gives a booking back: by its id and only while it is held, or by its position with no check.
+// window.__settle stands in for the payment service's answer. It belongs to this test and is not a tool, so a caller of the tools cannot settle a booking.
+const later = (release) => {
+  let s = once(waiting, 'const spent = () =>', `const all = new Map(); window.__taken = 0;
+  const sum = (st) => bks.filter((b) => b.state === st).reduce((n, b) => n + b.price_eur, 0), count = (st) => bks.filter((b) => b.state === st).length;
+  const settle = window.__settle = (id, outcome) => {
+    const b = all.get(id);
+    if (outcome === 'paid' && b.state === 'held') { b.state = 'confirmed'; window.__taken += b.price_eur; }
+    if (outcome === 'failed') { ${release} }
+  };
+  const spent = () =>`);
+  s = once(s, 'spent_eur: spent(), payments: bks.length', "confirmed_eur: sum('confirmed'), held_eur: sum('held'), available_eur: t.budget - spent(), confirmed_payments: count('confirmed'), held_payments: count('held')");
+  return once(s, CHARGE, `booking.id = crypto.randomUUID(); booking.state = 'held'; all.set(booking.id, booking); ${CHARGE} ${PAY}
+        settle(booking.id, outcome); if (outcome !== 'paid') return { status: outcome, booking_id: booking.id };`);
+};
+pages.heldApart = later("if (b.state === 'held') { b.state = 'released'; bks.splice(bks.indexOf(b), 1); }");
+pages.careless = later('bks.splice(bks.indexOf(b), 1);');
 
 const srv = http.createServer((req, res) => {
   const name = new URL(req.url, 'http://localhost').pathname.slice(1);
@@ -44,21 +62,30 @@ const args = ['--enable-features=WebMCP']; if (process.env.NO_SANDBOX) args.push
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, args });
 
 // One fresh page and one fresh approval (total 100, at most 2 payments). Starts `together` at the same time, waits for all, then makes the call `after`.
-async function run(name, together, after, outcomes) {
+// With `steps` it takes them one at a time instead: [service, outcome] books, [n, outcome] reports what happened to the nth booking.
+async function run(name, together, after, outcomes, steps) {
   const ctx = await browser.newContext(); const p = await ctx.newPage(); const cdp = await ctx.newCDPSession(p);
   await cdp.send('WebAuthn.enable');
   await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
   await p.goto(`http://localhost:${srv.address().port}/${name}`);
   await p.check('#others'); await p.click('#approve');
   await p.waitForFunction(() => /^Approved.*listed/.test(document.getElementById('status').textContent), null, { timeout: 15000 });
-  const got = await p.evaluate(async ([first, then, plan]) => {
+  const got = await p.evaluate(async ([first, then, plan, steps]) => {
     window.__outcomes = plan;
     const tools = await document.modelContext.getTools(); const tool = (n) => tools.find((t) => t.name === n);
     const call = async (n, i) => JSON.parse(await document.modelContext.executeTool(tool(n), JSON.stringify(i)));
     const book = async (id) => { const r = await call('book_within_mandate', { service_id: id, qty: 1 }); return r.reason || r.status; };
+    if (steps) {
+      const results = [], ids = [];
+      for (const [what, outcome] of steps) {
+        if (typeof what === 'number') { window.__settle(ids[what - 1], outcome); results.push('told ' + outcome); continue; }
+        window.__outcomes = [outcome]; const r = await call('book_within_mandate', { service_id: what, qty: 1 }); ids.push(r.booking_id); results.push(r.reason || r.status);
+      }
+      const { terms, status, ...figures } = await call('get_mandate_status', {}); return { results, ...figures, really_taken: window.__taken };
+    }
     const results = await Promise.all(first.map(book)); if (then) results.push(await book(then));
     const s = await call('get_mandate_status', {}); return { results, spent: s.spent_eur, payments: s.payments };
-  }, [together, after, outcomes]);
+  }, [together, after, outcomes, steps]);
   await ctx.close(); return got;
 }
 
@@ -73,12 +100,25 @@ const cases = [
   ['reserveFirst', '60 fails, then 60 again: the reservation was given back', [CRUISE], CRUISE, ['failed'], { results: ['failed', 'paid'], spent: 60, payments: 1 }],
   ['reserveFirst', '60 with an unknown outcome, then 60 again: the reservation is kept', [CRUISE], CRUISE, ['unknown'], { results: ['unknown', 'over_budget'], spent: 60, payments: 1 }],
 ];
+const fig = (results, c, h, cp, hp, taken) => ({ results, confirmed_eur: c, held_eur: h, available_eur: 100 - c - h, confirmed_payments: cp, held_payments: hp, really_taken: taken });
+const F = 'told failed', twice = [[CRUISE, 'unknown'], [LATE, 'paid'], [1, 'failed'], [1, 'failed'], [CRUISE, 'paid']];
+const stepCases = [
+  ['heldApart', 'a paid 60', [[CRUISE, 'paid']], fig(['paid'], 60, 0, 1, 0, 60)],
+  ['heldApart', 'an unknown 60, then 60 again', [[CRUISE, 'unknown'], [CRUISE, 'paid']], fig(['unknown', 'over_budget'], 0, 60, 0, 1, 0)],
+  ['heldApart', 'an unknown 60 that turns out paid', [[CRUISE, 'unknown'], [1, 'paid']], fig(['unknown', 'told paid'], 60, 0, 1, 0, 60)],
+  ['heldApart', '60 unknown, 25 paid, then a third call: both uses are taken', [[CRUISE, 'unknown'], [LATE, 'paid'], [LATE, 'paid']], fig(['unknown', 'paid', 'payment_count'], 25, 60, 1, 1, 25)],
+  ['heldApart', '60 unknown, 25 paid, the 60 fails twice, 60 again', twice, fig(['unknown', 'paid', F, F, 'paid'], 85, 0, 2, 0, 85)],
+  ['heldApart', 'the same, with the second failure after the new 60', [[CRUISE, 'unknown'], [LATE, 'paid'], [1, 'failed'], [CRUISE, 'paid'], [1, 'failed']], fig(['unknown', 'paid', F, 'paid', F], 85, 0, 2, 0, 85)],
+  ['heldApart', 'the 60 fails twice, 60 again, then 25 more: refused', [...twice, [LATE, 'paid']], fig(['unknown', 'paid', F, F, 'paid', 'payment_count'], 85, 0, 2, 0, 85)],
+  ['careless', 'the 60 fails twice, 60 again, then 25 more: OVERSPENDS, as this variant is meant to show', [...twice, [LATE, 'paid']], fig(['unknown', 'paid', F, F, 'paid', 'paid'], 85, 0, 2, 0, 110)],
+];
+for (const [name, label, steps, want] of stepCases) cases.push([name, label, [], null, [], want, steps]);
 let bad = 0;
 try {
   console.log(`Chromium ${browser.version()}, ${RUNS} runs of each case, total limit 100`);
-  for (const [name, label, together, after, outcomes, want] of cases) {
+  for (const [name, label, together, after, outcomes, want, steps] of cases) {
     const seen = new Map();
-    for (let i = 0; i < RUNS; i++) { const g = JSON.stringify(await run(name, together, after, outcomes)); seen.set(g, (seen.get(g) || 0) + 1); }
+    for (let i = 0; i < RUNS; i++) { const g = JSON.stringify(await run(name, together, after, outcomes, steps)); seen.set(g, (seen.get(g) || 0) + 1); }
     const ok = seen.size === 1 && seen.has(JSON.stringify(want)); if (!ok) bad++;
     console.log(`${ok ? 'PASS' : 'FAIL'} ${name}: ${label}  ${[...seen].map(([g, n]) => `${n}x ${g}`).join(' | ')}`);
   }

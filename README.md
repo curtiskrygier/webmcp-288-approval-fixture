@@ -27,7 +27,7 @@ No money moves and there is no server. Prices come from a table in the page and 
 
 ## Two calls in flight
 
-`in-flight.mjs` starts two bookings at the same moment under one approval with a total of 100. It does not change `index.html`: it makes two variants of the page in memory, each with a simulated 60 ms payment, and runs the same calls against all three.
+`in-flight.mjs` starts two bookings at the same moment under one approval with a total of 100. It does not change `index.html`: it makes variants of the page in memory, each with a simulated 60 ms payment, and runs the same calls against them.
 
 | Page | Two calls for 60 | 60 and 25 |
 |---|---|---|
@@ -39,7 +39,19 @@ The published page is safe here only because its `execute` checks and charges in
 
 In the third page a payment known to have failed gives its reservation back, so a later call for 60 is paid. A payment with an unknown outcome, such as a timeout, keeps its reservation, so a later call for 60 is refused.
 
-The payment is a timer and its outcome is set by the script. Finding out later what happened to an unknown payment is not covered. Neither is a host and a service sharing one approval, or one approval used from several tabs or processes.
+The payment is a timer and its outcome is set by the script. The test does not cover a host and a service sharing one approval, or one approval used from several tabs or processes.
+
+### Held is not spent
+
+On the pages above, `get_mandate_status` gives the same figures for a payment that went through and for one with an unknown outcome. Two more variants report them apart: confirmed and held, for the amount and for the number of payments, and one figure for what is still available. The limit is checked against confirmed plus held. Both can be told later what happened to a held booking.
+
+| What happens (limit 100, at most 2 payments) | Gives back by id, only while held | Gives back by position, with no check |
+|---|---|---|
+| An unknown 60 | 0 confirmed, 60 held | not run |
+| 60 unknown, 25 paid, the 60 is reported failed twice, a new 60 is paid | 85 confirmed | see the next row |
+| The same, then another 25 | refused, 85 taken | **paid: reports 85, 110 taken** |
+
+In the second column the repeated failure finds nothing to give back and removes the paid 25 from the record instead. The test reports what happened to a booking through a hook in the page that is not a tool, so a caller of the tools cannot settle a booking.
 
 ## Run it
 
@@ -55,7 +67,7 @@ CHROMIUM_PATH=/path/to/chromium node in-flight.mjs
 
 The driver runs 33 checks. It prints the browser version, one PASS or FAIL line per check (a scenario that cannot finish prints a FAIL line too), and the observed stale-handle error. It writes `last-run.json` and exits 1 if any check fails.
 
-`in-flight.mjs` runs 8 cases, 5 times each (set `RUNS` to change that), and exits 1 if any run differs from what is expected. One case is expected to overspend.
+`in-flight.mjs` runs 16 cases, 5 times each (set `RUNS` to change that), and exits 1 if any run differs from what is expected. Two cases are expected to overspend.
 
 To explore by hand, run `node serve.mjs` and open the printed address in a Chromium with `--enable-features=WebMCP`. The first Approve registers a throwaway passkey for `localhost` (it asks for a non-discoverable one, but some authenticators make a discoverable one anyway, and every reload makes a new one, so delete the "fixture" entries afterwards) and then asks for an assertion, so you will see two prompts. A virtual authenticator (DevTools, WebAuthn panel) is the easiest way through.
 
@@ -64,7 +76,7 @@ To explore by hand, run `node serve.mjs` and open the printed address in a Chrom
 - `index.html`: the page and the tool registration.
 - `serve.mjs`: a static server bound to localhost (WebAuthn needs a hostname, not an IP address).
 - `run.mjs`: the driver and the checks.
-- `in-flight.mjs`: two calls at once against one approval, on the page and two variants of it.
+- `in-flight.mjs`: two calls at once against one approval, on the page and variants of it, and what the status should say about a payment with an unknown outcome.
 - `package.json` and `package-lock.json`: the one dependency (`playwright-core`, locked) and the two scripts.
 - `LICENSE`: MIT.
 - `.gitignore`: keeps `last-run.json` and `node_modules/` out of the repository.
