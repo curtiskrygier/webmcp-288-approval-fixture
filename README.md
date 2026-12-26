@@ -50,6 +50,9 @@ On the pages above, `get_mandate_status` gives the same figures for a payment th
 | An unknown 60 | 0 confirmed, 60 held | not run |
 | 60 unknown, 25 paid, the 60 is reported failed twice, a new 60 is paid | 85 confirmed | see the next row |
 | The same, then another 25 | refused, 85 taken | **paid: reports 85, 110 taken** |
+| 60 unknown, it is reported failed, B (60) takes the freed amount, the failure is delivered again | nothing changes | **B is lost: 60 becomes 0, 40 available becomes 100** |
+
+The last row compares the amounts, the use counts and the state of each booking immediately before and after the repeated failure, with B paid and with B still unknown. It shows the error without a further payment.
 
 In the second column the repeated failure finds nothing to give back and removes the paid 25 from the record instead. The test reports what happened to a booking through a hook in the page that is not a tool, so a caller of the tools cannot settle a booking.
 
@@ -67,7 +70,7 @@ CHROMIUM_PATH=/path/to/chromium node in-flight.mjs
 
 The driver runs 33 checks. It prints the browser version, one PASS or FAIL line per check (a scenario that cannot finish prints a FAIL line too), and the observed stale-handle error. It writes `last-run.json` and exits 1 if any check fails.
 
-`in-flight.mjs` runs 16 cases, 5 times each (set `RUNS` to change that), and exits 1 if any run differs from what is expected. Two cases are expected to overspend.
+`in-flight.mjs` runs 20 cases, 5 times each (set `RUNS` to change that), and exits 1 if any run differs from what is expected. Two cases are expected to overspend and two to lose a booking.
 
 To explore by hand, run `node serve.mjs` and open the printed address in a Chromium with `--enable-features=WebMCP`. The first Approve registers a throwaway passkey for `localhost` (it asks for a non-discoverable one, but some authenticators make a discoverable one anyway, and every reload makes a new one, so delete the "fixture" entries afterwards) and then asks for an assertion, so you will see two prompts. A virtual authenticator (DevTools, WebAuthn panel) is the easiest way through.
 

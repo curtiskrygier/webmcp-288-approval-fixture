@@ -44,6 +44,7 @@ const later = (release) => {
     if (outcome === 'paid' && b.state === 'held') { b.state = 'confirmed'; window.__taken += b.price_eur; }
     if (outcome === 'failed') { ${release} }
   };
+  window.__states = () => [...all.values()].map((b) => (bks.includes(b) || b.state === 'released' ? b.state : 'missing from the record'));
   const spent = () =>`);
   s = once(s, 'spent_eur: spent(), payments: bks.length', "confirmed_eur: sum('confirmed'), held_eur: sum('held'), available_eur: t.budget - spent(), confirmed_payments: count('confirmed'), held_payments: count('held')");
   return once(s, CHARGE, `booking.id = crypto.randomUUID(); booking.state = 'held'; all.set(booking.id, booking); ${CHARGE} ${PAY}
@@ -63,6 +64,7 @@ const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PAT
 
 // One fresh page and one fresh approval (total 100, at most 2 payments). Starts `together` at the same time, waits for all, then makes the call `after`.
 // With `steps` it takes them one at a time instead: [service, outcome] books, [n, outcome] reports what happened to the nth booking.
+// [n, outcome, 'again'] delivers a report that was delivered before, and compares the status figures and the state of every booking immediately before and after it.
 async function run(name, together, after, outcomes, steps) {
   const ctx = await browser.newContext(); const p = await ctx.newPage(); const cdp = await ctx.newCDPSession(p);
   await cdp.send('WebAuthn.enable');
@@ -77,8 +79,14 @@ async function run(name, together, after, outcomes, steps) {
     const book = async (id) => { const r = await call('book_within_mandate', { service_id: id, qty: 1 }); return r.reason || r.status; };
     if (steps) {
       const results = [], ids = [];
-      for (const [what, outcome] of steps) {
-        if (typeof what === 'number') { window.__settle(ids[what - 1], outcome); results.push('told ' + outcome); continue; }
+      const look = async () => { const { terms, status, ...f } = await call('get_mandate_status', {}); window.__states().forEach((st, i) => { f['booking_' + (i + 1)] = st; }); return f; };
+      for (const [what, outcome, again] of steps) {
+        if (typeof what === 'number') {
+          const before = again && await look(); window.__settle(ids[what - 1], outcome);
+          if (!again) { results.push('told ' + outcome); continue; }
+          const now = await look(), diff = Object.keys(before).filter((k) => before[k] !== now[k]).map((k) => `${k} ${before[k]} -> ${now[k]}`);
+          results.push(`told ${outcome} again: ` + (diff.join(', ') || 'nothing changed')); continue;
+        }
         window.__outcomes = [outcome]; const r = await call('book_within_mandate', { service_id: what, qty: 1 }); ids.push(r.booking_id); results.push(r.reason || r.status);
       }
       const { terms, status, ...figures } = await call('get_mandate_status', {}); return { results, ...figures, really_taken: window.__taken };
@@ -111,6 +119,11 @@ const stepCases = [
   ['heldApart', 'the same, with the second failure after the new 60', [[CRUISE, 'unknown'], [LATE, 'paid'], [1, 'failed'], [CRUISE, 'paid'], [1, 'failed']], fig(['unknown', 'paid', F, 'paid', F], 85, 0, 2, 0, 85)],
   ['heldApart', 'the 60 fails twice, 60 again, then 25 more: refused', [...twice, [LATE, 'paid']], fig(['unknown', 'paid', F, F, 'paid', 'payment_count'], 85, 0, 2, 0, 85)],
   ['careless', 'the 60 fails twice, 60 again, then 25 more: OVERSPENDS, as this variant is meant to show', [...twice, [LATE, 'paid']], fig(['unknown', 'paid', F, F, 'paid', 'paid'], 85, 0, 2, 0, 110)],
+  // The first failure frees the 60 and a second booking takes it. The first failure is then delivered again: nothing may change, with no further payment needed to see it.
+  ['heldApart', '60 unknown, it fails, B (60) is paid, the failure comes again', [[CRUISE, 'unknown'], [1, 'failed'], [CRUISE, 'paid'], [1, 'failed', 'again']], fig(['unknown', F, 'paid', F + ' again: nothing changed'], 60, 0, 1, 0, 60)],
+  ['heldApart', 'the same, with B (60) still unknown', [[CRUISE, 'unknown'], [1, 'failed'], [CRUISE, 'unknown'], [1, 'failed', 'again']], fig(['unknown', F, 'unknown', F + ' again: nothing changed'], 0, 60, 0, 1, 0)],
+  ['careless', 'B (60) is paid, the failure comes again: B IS LOST, as this variant is meant to show', [[CRUISE, 'unknown'], [1, 'failed'], [CRUISE, 'paid'], [1, 'failed', 'again']], fig(['unknown', F, 'paid', F + ' again: confirmed_eur 60 -> 0, available_eur 40 -> 100, confirmed_payments 1 -> 0, booking_2 confirmed -> missing from the record'], 0, 0, 0, 0, 60)],
+  ['careless', 'the same, with B (60) still unknown: B IS LOST', [[CRUISE, 'unknown'], [1, 'failed'], [CRUISE, 'unknown'], [1, 'failed', 'again']], fig(['unknown', F, 'unknown', F + ' again: held_eur 60 -> 0, available_eur 40 -> 100, held_payments 1 -> 0, booking_2 held -> missing from the record'], 0, 0, 0, 0, 0)],
 ];
 for (const [name, label, steps, want] of stepCases) cases.push([name, label, [], null, [], want, steps]);
 let bad = 0;
