@@ -53,6 +53,32 @@ const later = (release) => {
 pages.heldApart = later("if (b.state === 'held') { b.state = 'released'; bks.splice(bks.indexOf(b), 1); }");
 pages.careless = later('bks.splice(bks.indexOf(b), 1);');
 
+// The repeat. The limits alone let a booking be made a second time: after an unknown outcome the agent cannot know whether the first went
+// through, and an identical call that still fits is simply booked. askRepeat is heldApart with one rule more: the same service and quantity,
+// still held, or confirmed in the last ten minutes, is not booked by a call. The page asks the person, and their yes books it once.
+let ask = once(pages.heldApart, 'execute: async (args) => {', 'execute: async function book(args) {');
+ask = once(ask, "b.state = 'confirmed';", "b.state = 'confirmed'; b.at = Date.now();");
+ask = once(ask, 'const booking = { service_id: args.service_id, qty, price_eur: price };', `const same = bks.filter((b) => b.service_id === args.service_id && b.qty === qty && (b.state === 'held' || Date.now() - b.at < 600000));
+        const key = args.service_id + ' x ' + qty;
+        if (same.length && approval.yes !== key) {
+          const held = same.some((b) => b.state === 'held');
+          if (!document.getElementById('ask')) {
+            const box = document.createElement('div'); box.id = 'ask'; box.setAttribute('role', 'alertdialog');
+            box.append('Book ' + key + ' again? ' + (held ? 'It is not known yet whether the first one went through. ' : 'You booked this a few minutes ago. '));
+            for (const [id, text] of [['yes', 'Yes, once more'], ['no', 'No']]) {
+              const bt = document.createElement('button'); bt.type = 'button'; bt.id = id; bt.textContent = text;
+              bt.onclick = () => { box.remove(); if (id === 'yes' && live()) { approval.yes = key; book(args); } };
+              box.append(bt);
+            }
+            document.body.append(box);
+          }
+          return { status: 'needs_person', reason: held ? 'same_booking_held' : 'same_booking_recent' };
+        }
+        approval.yes = null;
+        const booking = { service_id: args.service_id, qty, price_eur: price };`);
+ask = once(ask, 'const approval = Object.freeze({ terms, digest: expected, bookings: [] });', 'const approval = Object.seal({ terms, digest: expected, bookings: [], yes: null });');
+pages.askRepeat = once(ask, 'state.approved = null; baseOn();', "state.approved = null; document.getElementById('ask')?.remove(); baseOn();");
+
 const srv = http.createServer((req, res) => {
   const name = new URL(req.url, 'http://localhost').pathname.slice(1);
   if (!Object.hasOwn(pages, name)) { res.statusCode = 404; res.end('not found'); return; }
@@ -81,6 +107,9 @@ async function run(name, together, after, outcomes, steps) {
       const results = [], ids = [];
       const look = async () => { const { terms, status, ...f } = await call('get_mandate_status', {}); window.__states().forEach((st, i) => { f['booking_' + (i + 1)] = st; }); return f; };
       for (const [what, outcome, again] of steps) {
+        if (what === 'person') {   // the person answers the page's question; no tool can do this
+          window.__outcomes = [again]; const bt = document.getElementById(outcome); bt.click(); await new Promise((r) => setTimeout(r, 200)); results.push('person said ' + outcome); continue;
+        }
         if (typeof what === 'number') {
           const before = again && await look(); window.__settle(ids[what - 1], outcome);
           if (!again) { results.push('told ' + outcome); continue; }
@@ -125,6 +154,16 @@ const stepCases = [
   ['careless', 'B (60) is paid, the failure comes again: B IS LOST, as this variant is meant to show', [[CRUISE, 'unknown'], [1, 'failed'], [CRUISE, 'paid'], [1, 'failed', 'again']], fig(['unknown', F, 'paid', F + ' again: confirmed_eur 60 -> 0, available_eur 40 -> 100, confirmed_payments 1 -> 0, booking_2 confirmed -> missing from the record'], 0, 0, 0, 0, 60)],
   ['careless', 'the same, with B (60) still unknown: B IS LOST', [[CRUISE, 'unknown'], [1, 'failed'], [CRUISE, 'unknown'], [1, 'failed', 'again']], fig(['unknown', F, 'unknown', F + ' again: held_eur 60 -> 0, available_eur 40 -> 100, held_payments 1 -> 0, booking_2 held -> missing from the record'], 0, 0, 0, 0, 0)],
 ];
+const Q = [[LATE, 'unknown'], [LATE, 'paid']];
+stepCases.push(
+  ['heldApart', 'an unknown 25, then 25 again: MADE AGAIN WITH NO QUESTION, the gap', Q, fig(['unknown', 'paid'], 25, 25, 1, 1, 25)],
+  ['askRepeat', 'an unknown 25, then 25 again: the person is asked, nothing is booked', Q, fig(['unknown', 'same_booking_held'], 0, 25, 0, 1, 0)],
+  ['askRepeat', 'the same, and the person says no', [...Q, ['person', 'no']], fig(['unknown', 'same_booking_held', 'person said no'], 0, 25, 0, 1, 0)],
+  ['askRepeat', 'the same, and the person says yes: booked once more', [...Q, ['person', 'yes', 'paid']], fig(['unknown', 'same_booking_held', 'person said yes'], 25, 25, 1, 1, 25)],
+  ['askRepeat', 'a paid 25, then 25 again straight away: the person is asked', [[LATE, 'paid'], [LATE, 'paid']], fig(['paid', 'same_booking_recent'], 25, 0, 1, 0, 25)],
+  ['askRepeat', 'an unknown 25 reported failed, then 25 again: no question', [[LATE, 'unknown'], [1, 'failed'], [LATE, 'paid']], fig(['unknown', F, 'paid'], 25, 0, 1, 0, 25)],
+);
+cases.push(['askRepeat', 'two calls for 25 together: one is booked, the other asks', [LATE, LATE], null, [], { results: ['paid', 'same_booking_held'] }]);
 for (const [name, label, steps, want] of stepCases) cases.push([name, label, [], null, [], want, steps]);
 let bad = 0;
 try {

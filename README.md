@@ -56,6 +56,23 @@ The last row compares the amounts, the use counts and the state of each booking 
 
 In the second column the repeated failure finds nothing to give back and removes the paid 25 from the record instead. The test reports what happened to a booking through a hook in the page that is not a tool, so a caller of the tools cannot settle a booking.
 
+### The same booking twice
+
+The limits do not stop a repeat. After an unknown outcome the caller cannot know whether the booking went through, and an identical call that still fits is booked with no question: on `heldApart`, 25 unknown and then 25 again leaves 25 confirmed and 25 held.
+
+`askRepeat` is `heldApart` with one rule more. The same service and quantity, still held or confirmed in the last ten minutes, is not booked by a call. The call returns `needs_person`, the page asks, and a yes books it once, still inside the limits. A booking reported failed no longer counts, so it can be made again without a question.
+
+| What happens | `heldApart` | `askRepeat` |
+|---|---|---|
+| Unknown 25, then 25 again | booked again, no question | asked, nothing booked |
+| The person says no | not run | nothing booked |
+| The person says yes | not run | booked once more |
+| Paid 25, then 25 again at once | not run | asked |
+| Unknown 25, reported failed, then 25 again | not run | booked, no question |
+| Two calls for 25 together | not run | one booked, the other asks |
+
+Not tested: Stop pressed while the question is open, the ten minutes running out, and a second, different repeat while one question is open (only one question is shown). "Same" means service and quantity exactly, so 25 and then two of 25 is not asked about. The answer is two ordinary page buttons: no tool can press them, but a script or a host that can drive the page can, as with the rest of this fixture. `index.html` as published has no unknown outcomes and is not changed, so it will book a repeat that fits.
+
 ## Run it
 
 Needs Node 20 or later and Chromium with WebMCP enabled. It was tested on Chromium 153.0.8010.47 only. The call shapes it uses (`document.modelContext.registerTool`, `executeTool` with a JSON string) are Chromium 153's and the draft spec is still moving, so a newer build may need changes. The driver passes `--enable-features=WebMCP` itself.
@@ -70,7 +87,7 @@ CHROMIUM_PATH=/path/to/chromium node in-flight.mjs
 
 The driver runs 33 checks. It prints the browser version, one PASS or FAIL line per check (a scenario that cannot finish prints a FAIL line too), and the observed stale-handle error. It writes `last-run.json` and exits 1 if any check fails.
 
-`in-flight.mjs` runs 20 cases, 5 times each (set `RUNS` to change that), and exits 1 if any run differs from what is expected. Two cases are expected to overspend and two to lose a booking.
+`in-flight.mjs` runs 27 cases, 5 times each (set `RUNS` to change that), and exits 1 if any run differs from what is expected. Two cases are expected to overspend, two to lose a booking and one to make the same booking twice.
 
 To explore by hand, run `node serve.mjs` and open the printed address in a Chromium with `--enable-features=WebMCP`. The first Approve registers a throwaway passkey for `localhost` (it asks for a non-discoverable one, but some authenticators make a discoverable one anyway, and every reload makes a new one, so delete the "fixture" entries afterwards) and then asks for an assertion, so you will see two prompts. A virtual authenticator (DevTools, WebAuthn panel) is the easiest way through.
 
@@ -79,7 +96,7 @@ To explore by hand, run `node serve.mjs` and open the printed address in a Chrom
 - `index.html`: the page and the tool registration.
 - `serve.mjs`: a static server bound to localhost (WebAuthn needs a hostname, not an IP address).
 - `run.mjs`: the driver and the checks.
-- `in-flight.mjs`: two calls at once against one approval, on the page and variants of it, and what the status should say about a payment with an unknown outcome.
+- `in-flight.mjs`: two calls at once against one approval, on the page and variants of it, what the status should say about a payment with an unknown outcome, and asking before the same booking is made twice.
 - `package.json` and `package-lock.json`: the one dependency (`playwright-core`, locked) and the two scripts.
 - `LICENSE`: MIT.
 - `.gitignore`: keeps `last-run.json` and `node_modules/` out of the repository.
